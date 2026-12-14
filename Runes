@@ -1,0 +1,511 @@
+local Players = game:GetService("Players")
+local Workspace = game:GetService("Workspace")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local Player = Players.LocalPlayer
+local MonstersFolder = Workspace:WaitForChild("Monsters")
+
+local SetTarget = ReplicatedStorage
+    :WaitForChild("Remotes")
+    :WaitForChild("SetTarget")
+
+local Rayfield = loadstring(game:HttpGet(
+    "https://sirius.menu/rayfield"
+))()
+
+local Window = Rayfield:CreateWindow({
+    Name = "Monster Hunter",
+    LoadingTitle = "Monster Hunter",
+    LoadingSubtitle = "Fast Nearest Target System",
+    ConfigurationSaving = {
+        Enabled = false
+    },
+    KeySystem = false
+})
+
+local Tab = Window:CreateTab("Monster Hunter", 4483362458)
+
+-- SETTINGS
+
+local SelectedMonsterName = nil
+local AutoWalk = false
+
+local RefreshInterval = 1
+local NearDistance = 10
+
+local MonsterGroups = {}
+local OptionMap = {}
+
+local CurrentTarget = nil
+local ProcessedModels = {}
+local ActivatedModels = {}
+local LastAttempt = {}
+
+local ScanVersion = 0
+local LastMove = 0
+
+-- CHARACTER
+
+local function GetCharacter()
+    local Character = Player.Character
+    if not Character then return end
+
+    local Humanoid = Character:FindFirstChildOfClass("Humanoid")
+    local Root = Character:FindFirstChild("HumanoidRootPart")
+
+    if not Humanoid or not Root then
+        return
+    end
+
+    return Character, Humanoid, Root
+end
+
+-- GET MODEL PART
+
+local function GetModelPart(Model)
+    if not Model then return nil end
+
+    return Model:FindFirstChild("HumanoidRootPart")
+        or Model.PrimaryPart
+        or Model:FindFirstChildWhichIsA("BasePart", true)
+end
+
+-- SCANNER
+
+local function ScanMonsters()
+    local Groups = {}
+    local Map = {}
+
+    for _, Model in ipairs(MonstersFolder:GetChildren()) do
+        if Model:IsA("Model") then
+            Groups[Model.Name] = Groups[Model.Name] or {}
+
+            table.insert(Groups[Model.Name], Model)
+        end
+    end
+
+    MonsterGroups = Groups
+
+    local Options = {}
+
+    for Name, Models in pairs(Groups) do
+        local Label = Name .. " (" .. #Models .. ")"
+
+        table.insert(Options, Label)
+        Map[Label] = Name
+    end
+
+    table.sort(Options)
+
+    OptionMap = Map
+
+    return Options
+end
+
+-- GET NIL INSTANCE
+
+local function GetNil(Name, DebugId)
+    if type(getnilinstances) ~= "function" then
+        warn("getnilinstances() is unavailable")
+        return nil
+    end
+
+    local Success, Instances = pcall(getnilinstances)
+
+    if not Success then
+        warn("Could not retrieve nil instances")
+        return nil
+    end
+
+    for _, Object in ipairs(Instances) do
+        if Object.Name == Name then
+
+            local IDSuccess, ObjectDebugId = pcall(function()
+                return Object:GetDebugId()
+            end)
+
+            if IDSuccess and ObjectDebugId == DebugId then
+                return Object
+            end
+        end
+    end
+
+    return nil
+end
+
+-- EXECUTE SETTARGET
+
+local function ExecuteSetTarget(Model)
+    if not Model then return end
+    if ActivatedModels[Model] then return end
+
+    -- Retry at most once per second if lookup/invocation fails.
+    if os.clock() - (LastAttempt[Model] or 0) < 1 then
+        return
+    end
+
+    LastAttempt[Model] = os.clock()
+
+    local Success, DebugId = pcall(function()
+        return Model:GetDebugId()
+    end)
+
+    if not Success then
+        warn("Cannot retrieve DebugId:", Model.Name)
+        return
+    end
+
+    local TargetInstance = GetNil(Model.Name, DebugId)
+
+    if not TargetInstance then
+        warn(
+            "Matching nil instance not found:",
+            Model.Name,
+            DebugId
+        )
+        return
+    end
+
+    local InvokeSuccess, Result = pcall(function()
+        return SetTarget:InvokeServer(TargetInstance)
+    end)
+
+    if InvokeSuccess then
+        ActivatedModels[Model] = true
+
+        print(
+            "SetTarget invoked:",
+            Model.Name,
+            DebugId,
+            Result
+        )
+    else
+        warn("SetTarget invocation failed:", Result)
+    end
+end
+
+-- FIND NEAREST MODEL
+
+local function GetNearestMonster()
+    if not SelectedMonsterName then
+        return nil
+    end
+
+    local Character, Humanoid, Root = GetCharacter()
+    if not Root then return nil end
+
+    local NearestModel = nil
+    local NearestDistance = math.huge
+
+    for _, Model in ipairs(MonstersFolder:GetChildren()) do
+
+        if Model:IsA("Model")
+        and Model.Name == SelectedMonsterName
+        and not ProcessedModels[Model] then
+
+            local Target = GetModelPart(Model)
+
+            if Target then
+                local Distance = (
+                    Root.Position - Target.Position
+                ).Magnitude
+
+                if Distance < NearestDistance then
+                    NearestDistance = Distance
+                    NearestModel = Model
+                end
+            end
+        end
+    end
+
+    return NearestModel
+end
+
+-- WALK TO
+
+local function WalkToMonster(Model)
+    local Character, Humanoid, Root = GetCharacter()
+
+    if not Humanoid or not Root then
+        return false
+    end
+
+    if not Model or Model.Parent ~= MonstersFolder then
+        return false
+    end
+
+    local Target = GetModelPart(Model)
+
+    if not Target then
+        return false
+    end
+
+    Humanoid:MoveTo(Target.Position)
+
+    return true
+end
+
+-- TARGET REMOVAL DETECTION
+
+MonstersFolder.ChildRemoved:Connect(function(Model)
+
+    if Model == CurrentTarget then
+
+        ProcessedModels[Model] = true
+
+        CurrentTarget = nil
+
+        print(
+            "Monster removed. Finding next nearest:",
+            Model.Name
+        )
+
+    end
+
+end)
+
+-- RESET
+
+local function ResetSequence()
+    CurrentTarget = nil
+
+    ProcessedModels = {}
+    ActivatedModels = {}
+    LastAttempt = {}
+
+    ScanVersion = ScanVersion + 1
+end
+
+-- MAIN AUTOMATION
+
+local function StartAutoWalk()
+
+    ScanVersion = ScanVersion + 1
+
+    local MyVersion = ScanVersion
+
+    task.spawn(function()
+
+        while AutoWalk and ScanVersion == MyVersion do
+
+            local Character, Humanoid, Root = GetCharacter()
+
+            if Humanoid and Root then
+
+                -- CHECK CURRENT TARGET
+
+                if CurrentTarget then
+
+                    if CurrentTarget.Parent ~= MonstersFolder then
+
+                        ProcessedModels[CurrentTarget] = true
+                        CurrentTarget = nil
+
+                    end
+
+                end
+
+                -- FIND NEXT NEAREST MODEL
+
+                if not CurrentTarget then
+
+                    CurrentTarget = GetNearestMonster()
+                    LastMove = 0
+
+                    if CurrentTarget then
+                        print(
+                            "New target:",
+                            CurrentTarget.Name
+                        )
+                    end
+
+                end
+
+                -- PROCESS CURRENT TARGET
+
+                if CurrentTarget
+                and CurrentTarget.Parent == MonstersFolder then
+
+                    local Target = GetModelPart(CurrentTarget)
+
+                    if Target then
+
+                        local Distance = (
+                            Root.Position - Target.Position
+                        ).Magnitude
+
+                        -- NEAR TARGET
+
+                        if Distance <= NearDistance then
+
+                            ExecuteSetTarget(CurrentTarget)
+
+                        else
+
+                            -- UPDATE WALK DESTINATION
+                            -- Every 0.25 seconds
+
+                            if os.clock() - LastMove >= 0.25 then
+
+                                Humanoid:MoveTo(Target.Position)
+                                LastMove = os.clock()
+
+                            end
+
+                        end
+
+                    else
+
+                        -- Target has no usable part.
+                        -- Skip it.
+
+                        ProcessedModels[CurrentTarget] = true
+                        CurrentTarget = nil
+
+                    end
+
+                end
+
+            end
+
+            task.wait(0.05)
+
+        end
+
+    end)
+
+end
+
+-- DROPDOWN
+
+local Dropdown = Tab:CreateDropdown({
+    Name = "Select Monster",
+    Options = ScanMonsters(),
+    CurrentOption = {},
+    MultipleOptions = false,
+
+    Callback = function(Option)
+
+        local SelectedOption =
+            type(Option) == "table"
+            and Option[1]
+            or Option
+
+        SelectedMonsterName = OptionMap[SelectedOption]
+
+        ResetSequence()
+
+        if AutoWalk then
+            StartAutoWalk()
+        end
+
+        print("Selected monster:", SelectedMonsterName)
+
+    end
+})
+
+-- MANUAL REFRESH
+
+Tab:CreateButton({
+    Name = "Refresh Monster List",
+
+    Callback = function()
+
+        Dropdown:Refresh(ScanMonsters(), true)
+
+    end
+})
+
+-- AUTO WALK
+
+Tab:CreateToggle({
+    Name = "Auto WalkTo",
+    CurrentValue = false,
+
+    Callback = function(Value)
+
+        AutoWalk = Value
+
+        if Value then
+
+            ResetSequence()
+            StartAutoWalk()
+
+        else
+
+            ResetSequence()
+
+            local Character, Humanoid, Root = GetCharacter()
+
+            if Humanoid and Root then
+                Humanoid:MoveTo(Root.Position)
+            end
+
+        end
+
+    end
+})
+
+-- TARGET SETTINGS
+
+Tab:CreateSection("Target Settings")
+
+Tab:CreateSlider({
+    Name = "SetTarget Activation Distance",
+    Range = {3, 30},
+    Increment = 1,
+    Suffix = "Studs",
+    CurrentValue = 10,
+
+    Callback = function(Value)
+        NearDistance = Value
+    end
+})
+
+-- SCANNER SETTINGS
+
+Tab:CreateSection("Scanner Settings")
+
+Tab:CreateSlider({
+    Name = "Model Refresh Interval",
+    Range = {0.1, 10},
+    Increment = 0.1,
+    Suffix = "Seconds",
+    CurrentValue = 1,
+
+    Callback = function(Value)
+        RefreshInterval = Value
+    end
+})
+
+-- INDEPENDENT DROPDOWN SCANNER
+
+task.spawn(function()
+
+    local LastScan = 0
+
+    while true do
+
+        task.wait(0.05)
+
+        if os.clock() - LastScan >= RefreshInterval then
+
+            LastScan = os.clock()
+
+            local Options = ScanMonsters()
+
+            Dropdown:Refresh(Options, true)
+
+        end
+
+    end
+
+end)
+
+-- NOTIFICATION
+
+Rayfield:Notify({
+    Title = "Monster Hunter",
+    Content = "Fast nearest-target system initialized!",
+    Duration = 5
+})
